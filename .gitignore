@@ -1,0 +1,5 @@
+/kernelsite
+/cmd/kernelsite/kernelsite.bpf.o
+/tests/out/
+__pycache__/
+*.pyc

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>How it works</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+<h1>How it works</h1>
+<ol>
+<li>SYN arrives. The program answers with a SYN-ACK whose sequence number is a keyed SYN cookie, so nothing is stored.</li>
+<li>The request arrives. The program checks the cookie, creates a small connection record and parses the request line.</li>
+<li>The response bytes and their checksums already live in BPF maps. Segments are cloned out of the incoming packet, paced by the client window.</li>
+<li>FIN, ACK, done. A BPF timer removes idle records.</li>
+</ol>
+<p><a href="/">Back</a></p>
+</main>
+</body>
+</html>

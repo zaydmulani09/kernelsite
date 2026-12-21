@@ -1,0 +1,6 @@
+body { margin: 0; background: #0b0d18; color: #e8e6df; font: 17px/1.55 Georgia, serif; }
+main { max-width: 680px; margin: 48px auto; padding: 0 20px; }
+h1 { font-weight: normal; font-size: 34px; letter-spacing: 0.5px; }
+img { width: 100%; height: auto; border-radius: 6px; margin: 16px 0; }
+a { color: #f2b766; }
+li { margin-bottom: 8px; }

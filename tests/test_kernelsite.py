@@ -393,6 +393,9 @@ class KernelSite(unittest.TestCase):
 
     def test_18_xdp_mode(self):
         cli("ethtool", "-K", CDEV, "gro", "on")
+        obj = os.path.join(self.tmp, "xdp_pass.o")
+        run("clang", "-O2", "-g", "-target", "bpf", "-c", os.path.join(ROOT, "tests", "xdp_pass.bpf.c"), "-o", obj)
+        cli("ip", "link", "set", "dev", CDEV, "xdpdrv", "obj", obj, "sec", "xdp")
         type(self).deploy("--xdp")
         try:
             for rel in ("index.html", "big.bin", os.path.join("img", "mandelbrot.png")):
@@ -405,6 +408,7 @@ class KernelSite(unittest.TestCase):
             self.assertEqual(d["syn"], 0)
         finally:
             type(self).deploy()
+            cli("ip", "link", "set", "dev", CDEV, "xdpdrv", "off")
             cli("ethtool", "-K", CDEV, "gro", "off")
 
     def test_19_redeploy_new_content(self):

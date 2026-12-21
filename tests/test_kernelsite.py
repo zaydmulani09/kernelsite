@@ -19,7 +19,7 @@ CDEV = "ks-tc0"
 SIP = "10.77.1.1"
 CIP = "10.77.1.2"
 OUT = os.path.join(ROOT, "tests", "out")
-HEY = shutil.which("hey") or os.path.expanduser("~/go/bin/hey")
+HEY = os.environ.get("KS_HEY") or shutil.which("hey") or os.path.expanduser("~/go/bin/hey")
 
 
 def bpftool():
@@ -170,8 +170,11 @@ class KernelSite(unittest.TestCase):
         self.assertEqual(run("pgrep", "-x", "kernelsite", check=False).returncode, 1)
         listeners = srv("ss", "-Hltn").stdout.decode().strip()
         self.assertEqual(listeners, "")
-        progs = run(bpftool(), "prog", "show").stdout.decode()
-        self.assertIn("ks_ingress", progs)
+        st = ks("status", "--dev", SDEV, "--netns", SRV).stdout.decode()
+        self.assertRegex(st, r"link \d+  program \d+  attached to " + SDEV)
+        bt = bpftool()
+        if subprocess.run([bt, "version"], capture_output=True).returncode == 0:
+            self.assertIn("ks_ingress", run(bt, "prog", "show").stdout.decode())
 
     def test_01_every_file_sha256(self):
         for rel, data in sorted(self.files.items()):

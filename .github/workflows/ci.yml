@@ -1,0 +1,24 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev iproute2 ethtool tcpdump curl wget apache2-utils nginx python3-requests
+          go install github.com/rakyll/hey@latest
+          sudo cp "$(go env GOPATH)/bin/hey" /usr/local/bin/hey
+      - name: Build
+        run: make
+      - name: Unit tests
+        run: go test ./cmd/...
+      - name: Integration tests
+        run: |
+          mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpf /sys/fs/bpf
+          sudo python3 -m unittest -v tests/test_kernelsite.py

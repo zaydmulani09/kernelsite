@@ -124,28 +124,8 @@ struct conn {
 	__u8 dup;
 	__u8 fin_rcvd;
 	__u8 fin_sent;
+	__u8 ws;
 	struct pstate ps;
-};
-
-struct scratch {
-	__u8 buf[REQBUF];
-	struct pstate ps;
-};
-
-struct pkt {
-	__u8 smac[6];
-	__u8 dmac[6];
-	__u32 saddr;
-	__u32 daddr;
-	__u16 sport;
-	__u16 dport;
-	__u32 seq;
-	__u32 ack;
-	__u32 win;
-	__u32 flags;
-	__u32 doff;
-	__u32 plen;
-	__u32 poff;
 };
 
 struct hdr {
@@ -172,7 +152,32 @@ struct hdr {
 	__u16 tcsum;
 	__u16 urg;
 	__u32 opt;
+	__u32 opt2;
 } __attribute__((packed));
+
+struct scratch {
+	__u8 buf[REQBUF];
+	struct pstate ps;
+	__u32 omss;
+	__s32 ows;
+	struct hdr h;
+};
+
+struct pkt {
+	__u8 smac[6];
+	__u8 dmac[6];
+	__u32 saddr;
+	__u32 daddr;
+	__u16 sport;
+	__u16 dport;
+	__u32 seq;
+	__u32 ack;
+	__u32 win;
+	__u32 flags;
+	__u32 doff;
+	__u32 plen;
+	__u32 poff;
+};
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -282,7 +287,7 @@ static __always_inline __u32 cookie_hash(struct pkt *p, __u32 cisn, __u64 t)
 	__u64 m0 = (__u64)p->saddr | ((__u64)p->daddr << 32);
 	__u64 m1 = (__u64)p->sport | ((__u64)p->dport << 16) | ((__u64)cisn << 32);
 	__u64 h = siphash3(m0, m1, t);
-	return (__u32)(h ^ (h >> 32)) & ~7U;
+	return (__u32)(h ^ (h >> 32)) & ~0x7fU;
 }
 
 static __always_inline __u64 cookie_time(void)
@@ -293,9 +298,9 @@ static __always_inline __u64 cookie_time(void)
 static __always_inline int cookie_check(struct pkt *p, __u32 cookie, __u32 cisn)
 {
 	__u64 t = cookie_time();
-	__u32 want = cookie & ~7U;
+	__u32 want = cookie & ~0x7fU;
 	if (cookie_hash(p, cisn, t) == want || cookie_hash(p, cisn, t - 1) == want)
-		return cookie & 7;
+		return cookie & 0x7f;
 	return -1;
 }
 
@@ -324,61 +329,67 @@ struct sarg {
 static __always_inline void fill_hdr(struct hdr *hp, struct pkt *p, __u32 seq, __u32 ack, __u32 flags, __u32 len,
 				     __u32 psum, __u32 synmss)
 {
-	struct hdr h = {};
-	__u32 thl = synmss ? 24 : 20;
+	__u32 thl = synmss ? ((synmss & 0x10000) ? 28 : 24) : 20;
 	__u32 tot = 20 + thl + len;
 	__u64 sum = 0;
 	__u16 *w;
 	__u32 i;
 
-	__builtin_memcpy(h.dst, p->smac, 6);
-	__builtin_memcpy(h.src, p->dmac, 6);
-	h.proto = bpf_htons(ETH_P_IP);
-	h.vihl = 0x45;
-	h.tot = bpf_htons(tot);
-	h.frag = bpf_htons(0x4000);
-	h.ttl = 64;
-	h.ipproto = IPPROTO_TCP;
-	h.sa = p->daddr;
-	h.da = p->saddr;
-	h.sp = p->dport;
-	h.dp = p->sport;
-	h.seq = bpf_htonl(seq);
-	h.ack = bpf_htonl(ack);
-	h.off = (thl / 4) << 4;
-	h.flags = flags;
-	h.win = bpf_htons(65535);
+	__builtin_memset(hp, 0, sizeof(*hp));
+	__builtin_memcpy(hp->dst, p->smac, 6);
+	__builtin_memcpy(hp->src, p->dmac, 6);
+	hp->proto = bpf_htons(ETH_P_IP);
+	hp->vihl = 0x45;
+	hp->tot = bpf_htons(tot);
+	hp->frag = bpf_htons(0x4000);
+	hp->ttl = 64;
+	hp->ipproto = IPPROTO_TCP;
+	hp->sa = p->daddr;
+	hp->da = p->saddr;
+	hp->sp = p->dport;
+	hp->dp = p->sport;
+	hp->seq = bpf_htonl(seq);
+	hp->ack = bpf_htonl(ack);
+	hp->off = (thl / 4) << 4;
+	hp->flags = flags;
+	hp->win = bpf_htons(65535);
 	if (synmss)
-		h.opt = bpf_htonl(0x02040000 | (synmss & 0xffff));
+		hp->opt = bpf_htonl(0x02040000 | (synmss & 0xffff));
+	if (synmss & 0x10000)
+		hp->opt2 = bpf_htonl(0x01030300);
 
-	w = (__u16 *)((__u8 *)&h + 14);
+	w = (__u16 *)((__u8 *)hp + 14);
 	for (i = 0; i < 10; i++)
 		sum += w[i];
-	h.icsum = ~fold(sum) & 0xffff;
+	hp->icsum = ~fold(sum) & 0xffff;
 
 	sum = (p->saddr & 0xffff) + (p->saddr >> 16) + (p->daddr & 0xffff) + (p->daddr >> 16);
 	sum += bpf_htons(IPPROTO_TCP) + bpf_htons(thl + len);
-	w = (__u16 *)((__u8 *)&h + 34);
-	for (i = 0; i < 12; i++) {
+	w = (__u16 *)((__u8 *)hp + 34);
+	for (i = 0; i < 14; i++) {
 		if (i >= thl / 2)
 			break;
 		sum += w[i];
 	}
 	sum += psum;
-	h.tcsum = ~fold(sum) & 0xffff;
+	hp->tcsum = ~fold(sum) & 0xffff;
 
-	*hp = h;
 }
 
 __noinline int send_seg(struct __sk_buff *skb, struct pkt *p, struct sarg *g)
 {
-	struct hdr h = {};
-	__u32 thl, tot, seq, ack, flags, len, hs, use_hs, synmss;
+	__u32 thl, tot, seq, ack, flags, len, hs, use_hs, synmss, zero = 0;
 	__u64 goff;
 	__u32 psum = 0;
+	struct scratch *s;
+	struct hdr *h;
 
 	if (!p || !g)
 		return -1;
+	s = bpf_map_lookup_elem(&ks_scratch, &zero);
+	if (!s)
+		return -1;
+	h = &s->h;
 	seq = g->seq;
 	ack = g->ack;
 	flags = g->flags;
@@ -389,7 +400,7 @@ __noinline int send_seg(struct __sk_buff *skb, struct pkt *p, struct sarg *g)
 	synmss = g->synmss;
 	if (len > MAXSEG)
 		return -1;
-	thl = synmss ? 24 : 20;
+	thl = synmss ? ((synmss & 0x10000) ? 28 : 24) : 20;
 	tot = 20 + thl + len;
 	if (bpf_skb_change_tail(skb, 14 + tot, 0))
 		return -1;
@@ -408,13 +419,16 @@ __noinline int send_seg(struct __sk_buff *skb, struct pkt *p, struct sarg *g)
 		}
 	}
 
-	fill_hdr(&h, p, seq, ack, flags, len, psum, synmss);
+	fill_hdr(h, p, seq, ack, flags, len, psum, synmss);
 
-	if (synmss) {
-		if (bpf_skb_store_bytes(skb, 0, &h, 58, 0))
+	if (thl == 28) {
+		if (bpf_skb_store_bytes(skb, 0, h, 62, 0))
+			return -1;
+	} else if (thl == 24) {
+		if (bpf_skb_store_bytes(skb, 0, h, 58, 0))
 			return -1;
 	} else {
-		if (bpf_skb_store_bytes(skb, 0, &h, 54, 0))
+		if (bpf_skb_store_bytes(skb, 0, h, 54, 0))
 			return -1;
 	}
 
@@ -639,44 +653,67 @@ static __always_inline int load_pkt(struct __sk_buff *skb, struct pkt *p)
 	return 0;
 }
 
-static __always_inline __u32 parse_mss(struct __sk_buff *skb, struct pkt *p)
+struct octx {
+	struct scratch *s;
+	__u32 i;
+	__u32 n;
+};
+
+static long ostep(__u32 k, void *arg)
+{
+	struct octx *x = arg;
+	struct scratch *s = x->s;
+	__u32 i = x->i;
+	__u8 kind, l;
+
+	if (!s || i >= x->n || i >= 38)
+		return 1;
+	kind = s->buf[i & 63];
+	if (kind == 0)
+		return 1;
+	if (kind == 1) {
+		x->i = i + 1;
+		return 0;
+	}
+	l = s->buf[(i + 1) & 63];
+	if (kind == 2 && l == 4)
+		s->omss = ((__u32)s->buf[(i + 2) & 63] << 8) | s->buf[(i + 3) & 63];
+	if (kind == 3 && l == 3)
+		s->ows = s->buf[(i + 2) & 63];
+	if (l < 2)
+		return 1;
+	x->i = i + l;
+	return 0;
+}
+
+static __always_inline __u32 run_opts(struct scratch *s, __u32 n, int *ws)
+{
+	struct octx x = {};
+
+	s->omss = 536;
+	s->ows = -1;
+	x.s = s;
+	x.n = n;
+	bpf_loop(20, ostep, &x, 0);
+	*ws = s->ows;
+	return s->omss;
+}
+
+static __always_inline __u32 parse_mss(struct __sk_buff *skb, struct pkt *p, int *ws)
 {
 	__u32 zero = 0;
 	struct scratch *s = bpf_map_lookup_elem(&ks_scratch, &zero);
-	__u8 *o;
 	__u64 n = p->doff;
-	__u32 i = 0, mss = 536;
-	int k;
 
 	if (!s || n <= 20 || n > 60)
-		return mss;
+		return 536;
 	n -= 20;
 	BV(n);
 	if (n == 0 || n > 40)
-		return mss;
-	o = s->buf;
-	if (bpf_skb_load_bytes(skb, 54, o, n) < 0)
-		return mss;
-	for (k = 0; k < 20; k++) {
-		if (i >= n || i >= 38)
-			break;
-		__u8 kind = o[i & 63];
-		if (kind == 0)
-			break;
-		if (kind == 1) {
-			i++;
-			continue;
-		}
-		__u8 l = o[(i + 1) & 63];
-		if (kind == 2 && l == 4) {
-			mss = ((__u32)o[(i + 2) & 63] << 8) | o[(i + 3) & 63];
-			break;
-		}
-		if (l < 2)
-			break;
-		i += l;
-	}
-	return mss;
+		return 536;
+	if (bpf_skb_load_bytes(skb, 54, s->buf, n) < 0)
+		return 536;
+	return run_opts(s, n, ws);
 }
 
 static int idle_cb(void *map, struct ckey *k, struct conn *c)
@@ -756,11 +793,11 @@ int ks_ingress(struct __sk_buff *skb)
 	}
 
 	if (p.flags & F_SYN) {
-		__u32 mss, idx = 0, cookie;
-		int k;
+		__u32 mss, idx = 0, cookie, opt;
+		int k, ws = -1;
 		if (p.flags & F_ACK)
 			return TC_ACT_SHOT;
-		mss = parse_mss(skb, &p);
+		mss = parse_mss(skb, &p, &ws);
 		for (k = 7; k >= 0; k--) {
 			if (msstab[k] <= mss) {
 				idx = k;
@@ -768,9 +805,14 @@ int ks_ingress(struct __sk_buff *skb)
 			}
 		}
 		bpf_map_delete_elem(&ks_conns, &key);
+		opt = cfg_mss;
+		if (ws >= 0) {
+			idx |= ((ws > 14 ? 14 : ws) + 1) << 3;
+			opt |= 0x10000;
+		}
 		cookie = cookie_hash(&p, p.seq, cookie_time()) | idx;
 		stat(S_SYN, 1);
-		struct sarg g = { .seq = cookie, .ack = p.seq + 1, .flags = F_SYN | F_ACK, .synmss = cfg_mss };
+		struct sarg g = { .seq = cookie, .ack = p.seq + 1, .flags = F_SYN | F_ACK, .synmss = opt };
 		if (send_seg(skb, &p, &g) == 0)
 			bpf_clone_redirect(skb, skb->ifindex, 0);
 		return TC_ACT_SHOT;
@@ -816,6 +858,7 @@ int ks_ingress(struct __sk_buff *skb)
 			c->base = p.ack;
 			c->rcv_nxt = p.seq;
 			c->seg = seg_for(idx);
+			c->ws = (idx >> 3) ? (idx >> 3) - 1 : 0;
 			c->cwnd = 10 * c->seg;
 			c->ssthresh = 1 << 20;
 			c->last = now;
@@ -1020,7 +1063,8 @@ int ks_ingress(struct __sk_buff *skb)
 				pl.retx = 0;
 			}
 		} else {
-			__u32 lim = c->una + (p.win < c->cwnd ? p.win : c->cwnd);
+			__u32 rwnd = p.win << (c->ws & 15);
+			__u32 lim = c->una + (rwnd < c->cwnd ? rwnd : c->cwnd);
 			__u32 n = 0, rem, avail, sg = c->seg ? c->seg : UNIT;
 			if (c->nxt < c->len) {
 				rem = c->len - c->nxt;
@@ -1133,8 +1177,8 @@ int ks_xdp(struct xdp_md *ctx)
 	struct hdr out;
 	struct pkt p = {};
 	struct ckey key = {};
-	__u32 doff, tot, plen, flags, mss = 536, idx = 0, cookie;
-	__u8 *o;
+	__u32 doff, tot, plen, flags, mss = 536, idx = 0, cookie, opt;
+	int ws = -1;
 	int k, delta;
 
 	if ((void *)h + 54 > end)
@@ -1176,23 +1220,16 @@ int ks_xdp(struct xdp_md *ctx)
 	if (flags != F_SYN)
 		return XDP_PASS;
 
-	o = (__u8 *)data + 54;
-	for (k = 0; k < 10; k++) {
-		if ((void *)(o + 4) > end || o >= (__u8 *)data + 34 + doff)
-			break;
-		if (o[0] == 0)
-			break;
-		if (o[0] == 1) {
-			o++;
-			continue;
+	{
+		__u32 zero = 0;
+		struct scratch *sc = bpf_map_lookup_elem(&ks_scratch, &zero);
+		__u64 n = doff;
+		if (sc && n > 20 && n <= 60) {
+			n -= 20;
+			BV(n);
+			if (n > 0 && n <= 40 && bpf_xdp_load_bytes(ctx, 54, sc->buf, n) == 0)
+				mss = run_opts(sc, n, &ws);
 		}
-		if (o[0] == 2 && o[1] == 4) {
-			mss = ((__u32)o[2] << 8) | o[3];
-			break;
-		}
-		if (o[1] < 2)
-			break;
-		o += o[1];
 	}
 	for (k = 7; k >= 0; k--) {
 		if (msstab[k] <= mss) {
@@ -1200,16 +1237,28 @@ int ks_xdp(struct xdp_md *ctx)
 			break;
 		}
 	}
+	opt = cfg_mss;
+	if (ws >= 0) {
+		idx |= ((ws > 14 ? 14 : ws) + 1) << 3;
+		opt |= 0x10000;
+	}
 	cookie = cookie_hash(&p, p.seq, cookie_time()) | idx;
-	fill_hdr(&out, &p, cookie, p.seq + 1, F_SYN | F_ACK, 0, 0, cfg_mss);
-	delta = 58 - (int)((long)end - (long)data);
+	fill_hdr(&out, &p, cookie, p.seq + 1, F_SYN | F_ACK, 0, 0, opt);
+	if (opt & 0x10000)
+		delta = 62 - (int)((long)end - (long)data);
+	else
+		delta = 58 - (int)((long)end - (long)data);
 	if (bpf_xdp_adjust_tail(ctx, delta))
 		return XDP_PASS;
 	data = (void *)(long)ctx->data;
 	end = (void *)(long)ctx->data_end;
-	if (data + 58 > end)
-		return XDP_DROP;
-	__builtin_memcpy(data, &out, 58);
+	if (data + 62 > end) {
+		if (data + 58 > end || (opt & 0x10000))
+			return XDP_DROP;
+		__builtin_memcpy(data, &out, 58);
+	} else {
+		__builtin_memcpy(data, &out, 62);
+	}
 	stat(S_XDP_SYN, 1);
 	return XDP_TX;
 }

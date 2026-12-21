@@ -148,6 +148,9 @@ func enterNetns(name string) error {
 }
 
 func ensureBpffs() error {
+	if name := namedNetns(); name != "" {
+		return fmt.Errorf("running inside netns %s (ip netns exec), where pins would vanish on exit; run kernelsite on the host and pass --netns %s instead", name, name)
+	}
 	var st unix.Statfs_t
 	if err := unix.Statfs("/sys/fs/bpf", &st); err == nil && st.Type == unix.BPF_FS_MAGIC {
 		return os.MkdirAll(pinRoot, 0o700)
@@ -159,6 +162,24 @@ func ensureBpffs() error {
 		return fmt.Errorf("mount bpffs: %w", err)
 	}
 	return os.MkdirAll(pinRoot, 0o700)
+}
+
+func namedNetns() string {
+	var self unix.Stat_t
+	if unix.Stat("/proc/self/ns/net", &self) != nil {
+		return ""
+	}
+	ents, err := os.ReadDir("/run/netns")
+	if err != nil {
+		return ""
+	}
+	for _, e := range ents {
+		var st unix.Stat_t
+		if unix.Stat(filepath.Join("/run/netns", e.Name()), &st) == nil && st.Ino == self.Ino && st.Dev == self.Dev {
+			return e.Name()
+		}
+	}
+	return ""
 }
 
 func removePins(dir string) error {
@@ -270,7 +291,16 @@ func deploy(o opts) error {
 	if err != nil {
 		var ve *ebpf.VerifierError
 		if errors.As(err, &ve) {
-			return fmt.Errorf("verifier: %+v", ve)
+			log := ve.Log
+			if len(log) > 6 {
+				log = log[len(log)-6:]
+			}
+			for i, l := range log {
+				if len(l) > 160 {
+					log[i] = l[:160] + "..."
+				}
+			}
+			return fmt.Errorf("verifier rejected the program: %s\n%s", ve.Cause, strings.Join(log, "\n"))
 		}
 		return err
 	}
